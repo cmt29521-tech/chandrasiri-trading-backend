@@ -54,6 +54,8 @@ const envOrigins = [
   .filter(Boolean);
 
 const allowedOrigins = new Set([
+  "https://chandrasiri-traders.web.app",
+  "https://chandrasiri-traders.firebaseapp.com",
   "https://chandrasiri-trading-4fd84.web.app",
   "https://chandrasiri-trading-4fd84.firebaseapp.com",
   "http://localhost:5173",
@@ -85,6 +87,7 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 
 // 3. Request body size limits (keep upload route's own multer limits separate)
 app.use(express.json({ limit: "100kb" }));
