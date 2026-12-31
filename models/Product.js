@@ -6,6 +6,10 @@ const imageSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
+      validate: {
+        validator: (value) => /^https?:\/\/.+/i.test(value),
+        message: "Image URL must be a valid http:// or https:// link",
+      },
     },
     altText: {
       type: String,
@@ -116,9 +120,12 @@ const productSchema = new mongoose.Schema(
     },
     sku: {
       type: String,
-      unique: true,
-      sparse: true,
       trim: true,
+      set: (value) => {
+        if (typeof value !== "string") return undefined;
+        const trimmed = value.trim();
+        return trimmed === "" ? undefined : trimmed;
+      },
     },
     user: {
       type: mongoose.Schema.Types.ObjectId,
@@ -131,6 +138,7 @@ const productSchema = new mongoose.Schema(
   }
 );
 
+productSchema.index({ sku: 1 }, { unique: true, sparse: true });
 productSchema.index({ createdAt: -1 });
 productSchema.index({ rating: -1 });
 
