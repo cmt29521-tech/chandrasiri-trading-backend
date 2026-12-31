@@ -12,7 +12,7 @@ const productRoutes = require("./routes/productRoutes");
 const cartRoutes = require("./routes/cartRoutes");
 const checkoutRoutes = require("./routes/checkoutRoutes");
 const orderRoutes = require("./routes/orderRoutes");
-const payhereRoutes = require("./routes/payhereRoutes"); // match your actual filename
+const payhereRoutes = require("./routes/payhereRoutes");
 const uploadRoutes = require("./routes/uploadRoutes");
 const subscribeRoute = require("./routes/subscribeRoute");
 const adminRoutes = require("./routes/adminRoutes");
@@ -85,7 +85,6 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
-app.options("*", cors(corsOptions));
 
 // 3. Request body size limits (keep upload route's own multer limits separate)
 app.use(express.json({ limit: "100kb" }));
