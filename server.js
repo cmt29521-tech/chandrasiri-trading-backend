@@ -22,41 +22,70 @@ const adminOrderRoutes = require("./routes/adminOrderRoutes");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Trust reverse proxy when deployed (Render, Railway, Nginx) so rate-limit sees real client IPs
+// Trust reverse proxy when deployed (SnapDeploy, Render, Railway, Nginx) so rate-limit sees real client IPs
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
 
-// 1. Security headers (explicit referrerPolicy avoids accidental downgrade to no-referrer)
+// 1. Security headers
 app.use(
   helmet({
     referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    crossOriginResourcePolicy: { policy: "cross-origin" },
   })
 );
 
-// 2. CORS allowlist (supports comma-separated FRONTEND_URLS or FRONTEND_URL)
-const allowedOrigins = (
-  process.env.FRONTEND_URLS ||
-  process.env.FRONTEND_URL ||
-  "http://localhost:5173"
-)
+// 2. CORS allowlist (always keeps Firebase Hosting origins + normalized env overrides)
+const normalizeOrigin = (value = "") =>
+  value
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+
+const envOrigins = [
+  process.env.FRONTEND_URLS,
+  process.env.FRONTEND_URL,
+  process.env.FRONTENDURL,
+]
+  .filter(Boolean)
+  .join(",")
   .split(",")
-  .map((origin) => origin.trim())
+  .map(normalizeOrigin)
   .filter(Boolean);
 
-app.use(
-  cors({
-    origin(origin, callback) {
-      // Allow non-browser requests (curl, server-to-server webhooks) with no Origin header
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error("Not allowed by CORS"));
-    },
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  })
-);
+const allowedOrigins = new Set([
+  "https://chandrasiri-trading-4fd84.web.app",
+  "https://chandrasiri-trading-4fd84.firebaseapp.com",
+  "http://localhost:5173",
+  ...envOrigins,
+]);
+
+const corsOptions = {
+  origin(origin, callback) {
+    // Allow non-browser requests (curl, health checks, server-to-server webhooks) with no Origin header
+    if (!origin) {
+      return callback(null, true);
+    }
+    const normalized = normalizeOrigin(origin);
+    if (allowedOrigins.has(normalized)) {
+      return callback(null, true);
+    }
+    console.warn(
+      "CORS blocked origin:",
+      origin,
+      "Allowed:",
+      [...allowedOrigins]
+    );
+    return callback(new Error("Not allowed by CORS"));
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+  optionsSuccessStatus: 204,
+};
+
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 
 // 3. Request body size limits (keep upload route's own multer limits separate)
 app.use(express.json({ limit: "100kb" }));
@@ -141,4 +170,5 @@ app.use((err, _req, res, _next) => {
 
 app.listen(PORT, () => {
   console.log(`Server is running on http://localhost:${PORT}`);
+  console.log("CORS allowedOrigins:", [...allowedOrigins]);
 });
