@@ -24,12 +24,12 @@ const toSafeUser = (user) => ({
 // @route GET /api/admin/users
 // @desc Get all users (Admin only)
 // @access Private/Admin
-router.get("/", protect, admin, async (req, res) => {
+router.get("/", protect, admin, async (_req, res) => {
   try {
     const users = await User.find({})
       .select("-password")
       .sort({ createdAt: -1 });
-    return res.json(users);
+    return res.json(users.map(toSafeUser));
   } catch (error) {
     console.error("Admin fetch users error:", error.message);
     return res.status(500).json({ message: "Server Error" });
@@ -44,10 +44,11 @@ router.post("/", protect, admin, async (req, res) => {
   const email = String(req.body?.email || "").trim().toLowerCase();
   const password =
     typeof req.body?.password === "string" ? req.body.password : "";
+  const hasConfirmPassword = req.body?.confirmPassword !== undefined;
   const confirmPassword =
     typeof req.body?.confirmPassword === "string"
       ? req.body.confirmPassword
-      : undefined;
+      : "";
   const phone = String(req.body?.phone || "").trim().slice(0, 30);
   const city = String(req.body?.city || "").trim().slice(0, 60);
   const address = String(req.body?.address || "").trim().slice(0, 200);
@@ -55,6 +56,9 @@ router.post("/", protect, admin, async (req, res) => {
   const requestedRole =
     typeof req.body?.role === "string" ? req.body.role.trim() : "customer";
 
+  if (!name) {
+    return res.status(400).json({ message: "Name is required" });
+  }
   if (!email || !password) {
     return res.status(400).json({ message: "Email and password are required" });
   }
@@ -68,7 +72,7 @@ router.post("/", protect, admin, async (req, res) => {
       .status(400)
       .json({ message: "Password must be at least 8 characters" });
   }
-  if (confirmPassword !== undefined && password !== confirmPassword) {
+  if (hasConfirmPassword && password !== confirmPassword) {
     return res.status(400).json({ message: "Passwords do not match" });
   }
   if (!ALLOWED_ROLES.has(requestedRole)) {
@@ -124,7 +128,11 @@ router.put("/:id", protect, admin, async (req, res) => {
     }
 
     if (typeof req.body?.name === "string") {
-      user.name = req.body.name.trim().slice(0, 80);
+      const cleanName = req.body.name.trim().slice(0, 80);
+      if (!cleanName) {
+        return res.status(400).json({ message: "Name cannot be empty" });
+      }
+      user.name = cleanName;
     }
 
     if (typeof req.body?.email === "string") {
@@ -133,6 +141,13 @@ router.put("/:id", protect, admin, async (req, res) => {
         return res
           .status(400)
           .json({ message: "Please provide a valid email address" });
+      }
+      const duplicate = await User.findOne({
+        email: cleanEmail,
+        _id: { $ne: user._id },
+      });
+      if (duplicate) {
+        return res.status(400).json({ message: "Email is already in use" });
       }
       user.email = cleanEmail;
     }
