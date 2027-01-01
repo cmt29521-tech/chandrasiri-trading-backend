@@ -89,13 +89,15 @@ router.post("/", async (req, res) => {
     const normalizedEmail = String(email || "").trim().toLowerCase();
     const phoneNormalized = normalizePhoneDigits(phone);
 
-    // Prefer verified JWT userId; fall back to body userId only when unauthenticated
+    // Prefer verified JWT userId; only allow body userId if no Authorization header was sent
     const tokenUserId = resolveOptionalUserIdFromHeader(req);
     const bodyUserId =
-      req.body?.userId && mongoose.Types.ObjectId.isValid(req.body.userId)
+      !req.headers.authorization &&
+      req.body?.userId &&
+      mongoose.Types.ObjectId.isValid(req.body.userId)
         ? String(req.body.userId)
         : null;
-    const validUserId = tokenUserId || (req.headers.authorization ? null : bodyUserId);
+    const validUserId = tokenUserId || bodyUserId;
 
     // Enforce: max 1 appeal per order/cart context for this owner/session
     if (contextKey) {
@@ -122,7 +124,10 @@ router.post("/", async (req, res) => {
       }
     }
 
-    const subtotalAmount = safeItems.reduce((sum, i) => sum + i.qty * i.unitPrice, 0);
+    const subtotalAmount = safeItems.reduce(
+      (sum, i) => sum + i.qty * i.unitPrice,
+      0
+    );
     const reference = `DSC-${Date.now().toString().slice(-6)}`;
 
     const inquiry = await DiscountInquiry.create({
@@ -153,13 +158,25 @@ router.post("/", async (req, res) => {
 router.get("/my", protect, async (req, res) => {
   try {
     const contextKey = String(req.query.contextKey || "").trim();
-    const query = {
+    const baseQuery = {
       userId: req.user._id,
       status: { $in: ["pending", "approved"] },
-      ...(contextKey ? { contextKey } : {}),
     };
 
-    const list = await DiscountInquiry.find(query).sort({ createdAt: -1 }).lean();
+    // Try exact contextKey match first; if none, fall back to active inquiries for this user
+    // so Checkout can still recover status instead of silently dropping it
+    let list = contextKey
+      ? await DiscountInquiry.find({ ...baseQuery, contextKey })
+          .sort({ createdAt: -1 })
+          .lean()
+      : [];
+
+    if (list.length === 0) {
+      list = await DiscountInquiry.find(baseQuery)
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean();
+    }
 
     return res.json(
       list.map((doc) => ({
@@ -173,7 +190,7 @@ router.get("/my", protect, async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries/session/:sessionId — Guest session lookup (unowned inquiries only)
+// GET /api/discount-inquiries/session/:sessionId — Guest session lookup (unowned pending only)
 router.get("/session/:sessionId", async (req, res) => {
   try {
     const sessionId = String(req.params.sessionId || "").trim();
