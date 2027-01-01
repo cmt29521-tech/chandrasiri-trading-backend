@@ -107,11 +107,19 @@ const discountInquirySchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    redeemedOrderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Order",
+      default: null,
+    },
   },
   { timestamps: true }
 );
 
 discountInquirySchema.index({ createdAt: -1 });
 discountInquirySchema.index({ userId: 1, contextKey: 1, status: 1 });
+discountInquirySchema.index({ checkoutSessionId: 1, contextKey: 1 });
 
-module.exports = mongoose.model("DiscountInquiry", discountInquirySchema);
+module.exports =
+  mongoose.models.DiscountInquiry ||
+  mongoose.model("DiscountInquiry", discountInquirySchema);
