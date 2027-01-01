@@ -24,6 +24,18 @@ const discountInquirySchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true,
+    },
+    contextKey: {
+      type: String,
+      trim: true,
+      default: "",
+      index: true,
+    },
     customerName: {
       type: String,
       required: true,
@@ -34,11 +46,18 @@ const discountInquirySchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    phoneNormalized: {
+      type: String,
+      trim: true,
+      default: "",
+      index: true,
+    },
     email: {
       type: String,
       trim: true,
       lowercase: true,
       default: "",
+      index: true,
     },
     items: {
       type: [discountInquiryItemSchema],
@@ -68,9 +87,17 @@ const discountInquirySchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["pending", "approved", "declined"],
+      enum: ["pending", "approved", "declined", "redeemed"],
       default: "pending",
       index: true,
+    },
+    isClosed: {
+      type: Boolean,
+      default: false,
+    },
+    closedAt: {
+      type: Date,
+      default: null,
     },
     approvedAt: {
       type: Date,
@@ -85,5 +112,6 @@ const discountInquirySchema = new mongoose.Schema(
 );
 
 discountInquirySchema.index({ createdAt: -1 });
+discountInquirySchema.index({ userId: 1, contextKey: 1, status: 1 });
 
 module.exports = mongoose.model("DiscountInquiry", discountInquirySchema);
