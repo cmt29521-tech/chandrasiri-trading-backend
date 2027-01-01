@@ -4,6 +4,7 @@ const Checkout = require("../models/Checkout");
 const Cart = require("../models/Cart");
 const Order = require("../models/Order");
 const Product = require("../models/Product");
+const DiscountInquiry = require("../models/DiscountInquiry");
 const { protect, admin } = require("../middleware/authMiddleware");
 const { calculateShippingFee } = require("../utils/calculateShipping");
 
@@ -103,6 +104,8 @@ async function finalizePaidCheckout(checkoutId) {
         notes: "",
       },
       paymentMethod: claimedCheckout.paymentMethod,
+      discountInquiryId: claimedCheckout.discountInquiryId || undefined,
+      discountAmount: Number(claimedCheckout.discountAmount || 0),
       totalPrice: claimedCheckout.totalPrice,
       isPaid: true,
       paidAt: claimedCheckout.paidAt || claimedCheckout.finalizedAt,
@@ -112,6 +115,22 @@ async function finalizePaidCheckout(checkoutId) {
       payherePaymentId:
         claimedCheckout.paymentDetails?.payherePaymentId || undefined,
     });
+
+    if (claimedCheckout.discountInquiryId) {
+      await DiscountInquiry.findByIdAndUpdate(
+        claimedCheckout.discountInquiryId,
+        {
+          $set: {
+            status: "redeemed",
+            isClosed: true,
+            closedAt: new Date(),
+            redeemedOrderId: finalOrder._id,
+          },
+        }
+      ).catch((inqErr) =>
+        console.error("DiscountInquiry redeem failed:", inqErr.message)
+      );
+    }
 
     await Cart.findOneAndDelete({ user: claimedCheckout.user }).catch(
       (cartErr) =>
@@ -156,6 +175,8 @@ router.post("/", protect, async (req, res) => {
     paymentMethod,
     deliveryMethod,
     whatsappNumber,
+    discountInquiryId,
+    contextKey,
   } = req.body || {};
 
   if (!Array.isArray(checkoutItems) || checkoutItems.length === 0) {
@@ -249,7 +270,38 @@ router.post("/", protect, async (req, res) => {
       address: normalizedAddress.address,
     });
 
-    const computedTotal = subtotal + shipping.shippingFee;
+    // Server-verified approved discount lookup (never trust client discountAmount)
+    let appliedInquiryId = null;
+    let appliedDiscount = 0;
+
+    const inquiryQuery = {
+      status: "approved",
+      userId: req.user._id,
+    };
+
+    if (discountInquiryId && mongoose.Types.ObjectId.isValid(discountInquiryId)) {
+      inquiryQuery._id = discountInquiryId;
+    } else if (contextKey) {
+      inquiryQuery.contextKey = String(contextKey).trim();
+    }
+
+    const approvedInquiry = await DiscountInquiry.findOne(inquiryQuery).sort({
+      updatedAt: -1,
+    });
+
+    if (approvedInquiry) {
+      appliedInquiryId = approvedInquiry._id;
+      const rawDiscount = Number(approvedInquiry.discountAmount || 0);
+      if (Number.isFinite(rawDiscount) && rawDiscount > 0) {
+        appliedDiscount = Math.min(rawDiscount, subtotal + shipping.shippingFee);
+      }
+    }
+
+    const computedTotal = Math.max(
+      0,
+      subtotal + shipping.shippingFee - appliedDiscount
+    );
+
     if (!Number.isFinite(computedTotal) || computedTotal <= 0) {
       return res.status(400).json({ message: "Invalid computed order total" });
     }
@@ -262,6 +314,8 @@ router.post("/", protect, async (req, res) => {
       shippingFee: shipping.shippingFee,
       deliveryZone: shipping.zone,
       whatsappNumber: cleanWhatsapp,
+      discountInquiryId: appliedInquiryId,
+      discountAmount: appliedDiscount,
       paymentMethod: normalizePaymentMethod(paymentMethod),
       totalPrice: computedTotal,
       paymentStatus: "pending",
