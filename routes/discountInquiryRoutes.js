@@ -97,15 +97,17 @@ router.post("/", async (req, res) => {
         ? String(req.body.userId)
         : null;
     const validUserId = tokenUserId || bodyUserId;
+    const cleanSessionId = String(checkoutSessionId).trim();
 
     if (contextKey) {
-      const ownerFilter = validUserId
-        ? { userId: validUserId }
-        : { checkoutSessionId: String(checkoutSessionId).trim() };
+      const ownerConditions = [{ checkoutSessionId: cleanSessionId }];
+      if (validUserId) {
+        ownerConditions.push({ userId: validUserId });
+      }
 
       const existingForOrder = await DiscountInquiry.findOne({
         contextKey,
-        ...ownerFilter,
+        $or: ownerConditions,
       })
         .sort({ createdAt: -1 })
         .lean();
@@ -130,7 +132,7 @@ router.post("/", async (req, res) => {
 
     const inquiry = await DiscountInquiry.create({
       reference,
-      checkoutSessionId: String(checkoutSessionId).trim(),
+      checkoutSessionId: cleanSessionId,
       userId: validUserId,
       contextKey,
       customerName: String(customerName).trim(),
@@ -156,20 +158,22 @@ router.post("/", async (req, res) => {
 router.get("/my", protect, async (req, res) => {
   try {
     const contextKey = String(req.query.contextKey || "").trim();
+    const sessionId = String(req.query.sessionId || "").trim();
     const userId = req.user._id;
     const userEmail = String(req.user.email || "").trim().toLowerCase();
     const userPhoneNorm = normalizePhoneDigits(req.user.phone || "");
 
-    if (userEmail || userPhoneNorm) {
-      const contactOr = [];
-      if (userEmail) contactOr.push({ email: userEmail });
-      if (userPhoneNorm) contactOr.push({ phoneNormalized: userPhoneNorm });
+    const mergeOr = [];
+    if (sessionId) mergeOr.push({ checkoutSessionId: sessionId });
+    if (userEmail) mergeOr.push({ email: userEmail });
+    if (userPhoneNorm) mergeOr.push({ phoneNormalized: userPhoneNorm });
 
+    if (mergeOr.length > 0) {
       await DiscountInquiry.updateMany(
         {
           $and: [
             { $or: [{ userId: null }, { userId: { $exists: false } }] },
-            { $or: contactOr },
+            { $or: mergeOr },
           ],
         },
         { $set: { userId } }
@@ -178,7 +182,7 @@ router.get("/my", protect, async (req, res) => {
 
     const baseQuery = {
       userId,
-      status: { $in: ["pending", "approved"] },
+      status: { $in: ["pending", "approved", "redeemed", "declined"] },
     };
 
     let list = await DiscountInquiry.find({
@@ -207,7 +211,7 @@ router.get("/my", protect, async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries/session/:sessionId — Guest session lookup (unowned pending only)
+// GET /api/discount-inquiries/session/:sessionId — Guest session lookup
 router.get("/session/:sessionId", async (req, res) => {
   try {
     const sessionId = String(req.params.sessionId || "").trim();
@@ -219,8 +223,7 @@ router.get("/session/:sessionId", async (req, res) => {
 
     const query = {
       checkoutSessionId: sessionId,
-      userId: null,
-      status: "pending",
+      status: { $in: ["pending", "approved", "redeemed", "declined"] },
       ...(contextKey ? { contextKey } : {}),
     };
 
@@ -233,7 +236,10 @@ router.get("/session/:sessionId", async (req, res) => {
         .json({ message: "No discount inquiry found for this session" });
     }
 
-    return res.json({ ...latest, waLink: null });
+    return res.json({
+      ...latest,
+      waLink: latest.status === "approved" ? buildWaLink(latest) : null,
+    });
   } catch (err) {
     console.error("Lookup discount inquiry by session error:", err);
     return res.status(500).json({ message: "Server Error" });
@@ -253,14 +259,16 @@ router.get("/:id", async (req, res) => {
     }
 
     const tokenUserId = resolveOptionalUserIdFromHeader(req);
+    const sessionMatch =
+      req.query.session &&
+      inquiry.checkoutSessionId === String(req.query.session).trim();
+
     if (inquiry.userId) {
-      if (!tokenUserId || String(inquiry.userId) !== tokenUserId) {
+      const ownerMatch = tokenUserId && String(inquiry.userId) === tokenUserId;
+      if (!ownerMatch && !sessionMatch) {
         return res.status(403).json({ message: "Forbidden" });
       }
-    } else if (
-      req.query.session &&
-      inquiry.checkoutSessionId !== String(req.query.session).trim()
-    ) {
+    } else if (req.query.session && !sessionMatch) {
       return res.status(403).json({ message: "Forbidden" });
     }
 
