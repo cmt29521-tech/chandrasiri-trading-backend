@@ -5,7 +5,7 @@ const { protect, admin } = require("../middleware/authMiddleware");
 
 const router = express.Router();
 
-function normalizePhoneForWa(phone = "") {
+function normalizePhoneDigits(phone = "") {
   const digits = String(phone).replace(/\D/g, "");
   if (digits.startsWith("0") && digits.length === 10) {
     return `94${digits.slice(1)}`;
@@ -13,8 +13,19 @@ function normalizePhoneForWa(phone = "") {
   return digits;
 }
 
+function buildContextKey(items = [], explicitKey = "") {
+  if (explicitKey && String(explicitKey).trim()) {
+    return String(explicitKey).trim();
+  }
+  if (!Array.isArray(items) || items.length === 0) return "";
+  return items
+    .map((i) => `${String(i.productId || i.sku || i.name || "").trim()}:${Math.max(1, Number(i.qty) || 1)}`)
+    .sort()
+    .join("|");
+}
+
 function buildWaLink(doc) {
-  const waPhone = normalizePhoneForWa(doc.phone);
+  const waPhone = normalizePhoneDigits(doc.phone);
   if (!waPhone) return null;
 
   const text =
@@ -28,7 +39,15 @@ function buildWaLink(doc) {
 // POST /api/discount-inquiries — Buyer submits discount request from checkout
 router.post("/", async (req, res) => {
   try {
-    const { checkoutSessionId, customerName, phone, email, items = [] } = req.body || {};
+    const {
+      checkoutSessionId,
+      customerName,
+      phone,
+      email,
+      items = [],
+      userId,
+      contextKey: rawContextKey,
+    } = req.body || {};
 
     if (!checkoutSessionId || !customerName || !phone) {
       return res.status(400).json({
@@ -46,20 +65,51 @@ router.post("/", async (req, res) => {
         }))
       : [];
 
+    const contextKey = buildContextKey(safeItems, rawContextKey);
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const phoneNormalized = normalizePhoneDigits(phone);
+    const validUserId =
+      userId && mongoose.Types.ObjectId.isValid(userId) ? userId : null;
+
+    // Prevent duplicate *pending* appeal for the exact same item/cart context
+    if (contextKey) {
+      const ownerOr = [
+        ...(validUserId ? [{ userId: validUserId }] : []),
+        ...(normalizedEmail ? [{ email: normalizedEmail }] : []),
+        ...(phoneNormalized ? [{ phoneNormalized }] : []),
+      ];
+      const existingPending = await DiscountInquiry.findOne({
+        status: "pending",
+        contextKey,
+        ...(ownerOr.length > 0 ? { $or: ownerOr } : { checkoutSessionId: String(checkoutSessionId).trim() }),
+      }).lean();
+
+      if (existingPending) {
+        return res.status(409).json({
+          message: "You already have a pending discount appeal for these items.",
+          inquiry: existingPending,
+        });
+      }
+    }
+
     const subtotalAmount = safeItems.reduce((sum, i) => sum + i.qty * i.unitPrice, 0);
     const reference = `DSC-${Date.now().toString().slice(-6)}`;
 
     const inquiry = await DiscountInquiry.create({
       reference,
       checkoutSessionId: String(checkoutSessionId).trim(),
+      userId: validUserId,
+      contextKey,
       customerName: String(customerName).trim(),
       phone: String(phone).trim(),
-      email: String(email || "").trim().toLowerCase(),
+      phoneNormalized,
+      email: normalizedEmail,
       items: safeItems,
       subtotalAmount,
       discountAmount: 0,
       finalTotal: subtotalAmount,
       status: "pending",
+      isClosed: false,
     });
 
     return res.status(201).json(inquiry);
@@ -69,23 +119,78 @@ router.post("/", async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries/session/:sessionId — Account / checkout lookup by session
+// GET /api/discount-inquiries/my — Logged-in user lookup (merges matching guest inquiries)
+router.get("/my", protect, async (req, res) => {
+  try {
+    const userEmail = String(req.user?.email || "").trim().toLowerCase();
+    const userPhone = normalizePhoneDigits(req.user?.phone || req.query?.phone || "");
+
+    const claimFilters = [
+      ...(userEmail ? [{ email: userEmail }] : []),
+      ...(userPhone ? [{ phoneNormalized: userPhone }] : []),
+    ];
+
+    if (claimFilters.length > 0) {
+      await DiscountInquiry.updateMany(
+        { userId: null, $or: claimFilters },
+        { $set: { userId: req.user._id } }
+      );
+    }
+
+    const lookupOr = [
+      { userId: req.user._id },
+      ...claimFilters,
+    ];
+
+    const list = await DiscountInquiry.find({ $or: lookupOr })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return res.json(
+      list.map((doc) => ({
+        ...doc,
+        waLink: doc.status === "approved" ? buildWaLink(doc) : null,
+      }))
+    );
+  } catch (err) {
+    console.error("Lookup my discount inquiries error:", err);
+    return res.status(500).json({ message: "Server Error" });
+  }
+});
+
+// GET /api/discount-inquiries/session/:sessionId — Account / checkout lookup by session (+ email/phone fallback)
 router.get("/session/:sessionId", async (req, res) => {
   try {
     const sessionId = String(req.params.sessionId || "").trim();
-    if (!sessionId) {
-      return res.status(400).json({ message: "Session ID required" });
+    const email = String(req.query.email || "").trim().toLowerCase();
+    const phoneNormalized = normalizePhoneDigits(req.query.phone || "");
+    const contextKey = String(req.query.contextKey || "").trim();
+
+    if (!sessionId && !email && !phoneNormalized) {
+      return res.status(400).json({ message: "Session ID, email, or phone is required" });
     }
 
-    const latest = await DiscountInquiry.findOne({ checkoutSessionId: sessionId })
-      .sort({ createdAt: -1 })
-      .lean();
+    const orClauses = [
+      ...(sessionId ? [{ checkoutSessionId: sessionId }] : []),
+      ...(email ? [{ email }] : []),
+      ...(phoneNormalized ? [{ phoneNormalized }] : []),
+    ];
+
+    const query = {
+      $or: orClauses,
+      ...(contextKey ? { contextKey } : {}),
+    };
+
+    const latest = await DiscountInquiry.findOne(query).sort({ createdAt: -1 }).lean();
 
     if (!latest) {
       return res.status(404).json({ message: "No discount inquiry found for this session" });
     }
 
-    return res.json(latest);
+    return res.json({
+      ...latest,
+      waLink: latest.status === "approved" ? buildWaLink(latest) : null,
+    });
   } catch (err) {
     console.error("Lookup discount inquiry by session error:", err);
     return res.status(500).json({ message: "Server Error" });
@@ -123,7 +228,7 @@ router.get("/", protect, admin, async (req, res) => {
   try {
     const statusFilter = req.query.status;
     const query =
-      statusFilter && ["pending", "approved", "declined"].includes(statusFilter)
+      statusFilter && ["pending", "approved", "declined", "redeemed"].includes(statusFilter)
         ? { status: statusFilter }
         : {};
 
@@ -170,6 +275,8 @@ router.patch("/:id/approve", protect, admin, async (req, res) => {
       inquiry.adminNote = adminNote.trim();
     }
     inquiry.status = "approved";
+    inquiry.isClosed = true;
+    inquiry.closedAt = new Date();
     inquiry.approvedAt = new Date();
 
     await inquiry.save();
@@ -198,11 +305,37 @@ router.patch("/:id/decline", protect, admin, async (req, res) => {
       inquiry.adminNote = req.body.adminNote.trim();
     }
     inquiry.status = "declined";
+    inquiry.isClosed = true;
+    inquiry.closedAt = new Date();
     await inquiry.save();
 
     return res.json({ inquiry });
   } catch (err) {
     console.error("Decline discount inquiry error:", err);
+    return res.status(500).json({ message: "Server Error" });
+  }
+});
+
+// PATCH /api/discount-inquiries/:id/redeem — Mark approved discount as redeemed after order
+router.patch("/:id/redeem", protect, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: "Discount inquiry not found" });
+    }
+
+    const inquiry = await DiscountInquiry.findById(req.params.id);
+    if (!inquiry) {
+      return res.status(404).json({ message: "Discount inquiry not found" });
+    }
+
+    inquiry.status = "redeemed";
+    inquiry.isClosed = true;
+    inquiry.closedAt = inquiry.closedAt || new Date();
+    await inquiry.save();
+
+    return res.json({ inquiry });
+  } catch (err) {
+    console.error("Redeem discount inquiry error:", err);
     return res.status(500).json({ message: "Server Error" });
   }
 });
@@ -225,6 +358,25 @@ router.patch("/:id/whatsapp-sent", protect, admin, async (req, res) => {
     return res.json({ inquiry });
   } catch (err) {
     console.error("WhatsApp timestamp error:", err);
+    return res.status(500).json({ message: "Server Error" });
+  }
+});
+
+// DELETE /api/discount-inquiries/:id — Admin deletes a discount appeal
+router.delete("/:id", protect, admin, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: "Discount inquiry not found" });
+    }
+
+    const deleted = await DiscountInquiry.findByIdAndDelete(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ message: "Discount inquiry not found" });
+    }
+
+    return res.json({ deleted: true, id: req.params.id });
+  } catch (err) {
+    console.error("Delete discount inquiry error:", err);
     return res.status(500).json({ message: "Server Error" });
   }
 });
