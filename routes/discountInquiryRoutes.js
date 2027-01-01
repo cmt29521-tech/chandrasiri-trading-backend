@@ -1,5 +1,6 @@
 const express = require("express");
 const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
 const DiscountInquiry = require("../models/DiscountInquiry");
 const { protect, admin } = require("../middleware/authMiddleware");
 
@@ -42,6 +43,20 @@ function buildWaLink(doc) {
   return `https://wa.me/${waPhone}?text=${encodeURIComponent(text)}`;
 }
 
+function resolveOptionalUserIdFromHeader(req) {
+  const authHeader = req.headers.authorization || "";
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match || !process.env.JWT_SECRET) return null;
+
+  try {
+    const decoded = jwt.verify(match[1].trim(), process.env.JWT_SECRET);
+    const id = decoded?.user?.id || decoded?.id || decoded?._id;
+    return id && mongoose.Types.ObjectId.isValid(id) ? String(id) : null;
+  } catch {
+    return null;
+  }
+}
+
 // POST /api/discount-inquiries — Buyer submits discount request from checkout
 router.post("/", async (req, res) => {
   try {
@@ -51,7 +66,6 @@ router.post("/", async (req, res) => {
       phone,
       email,
       items = [],
-      userId,
       contextKey: rawContextKey,
     } = req.body || {};
 
@@ -74,22 +88,24 @@ router.post("/", async (req, res) => {
     const contextKey = buildContextKey(safeItems, rawContextKey);
     const normalizedEmail = String(email || "").trim().toLowerCase();
     const phoneNormalized = normalizePhoneDigits(phone);
-    const validUserId =
-      userId && mongoose.Types.ObjectId.isValid(userId) ? userId : null;
 
-    // Enforce: max 1 appeal per order/cart context; block if pending, approved, redeemed, or declined
+    // Prefer verified JWT userId; fall back to body userId only when unauthenticated
+    const tokenUserId = resolveOptionalUserIdFromHeader(req);
+    const bodyUserId =
+      req.body?.userId && mongoose.Types.ObjectId.isValid(req.body.userId)
+        ? String(req.body.userId)
+        : null;
+    const validUserId = tokenUserId || (req.headers.authorization ? null : bodyUserId);
+
+    // Enforce: max 1 appeal per order/cart context for this owner/session
     if (contextKey) {
-      const ownerOr = [
-        ...(validUserId ? [{ userId: validUserId }] : []),
-        ...(normalizedEmail ? [{ email: normalizedEmail }] : []),
-        ...(phoneNormalized ? [{ phoneNormalized }] : []),
-      ];
+      const ownerFilter = validUserId
+        ? { userId: validUserId }
+        : { checkoutSessionId: String(checkoutSessionId).trim() };
 
       const existingForOrder = await DiscountInquiry.findOne({
         contextKey,
-        ...(ownerOr.length > 0
-          ? { $or: ownerOr }
-          : { checkoutSessionId: String(checkoutSessionId).trim() }),
+        ...ownerFilter,
       })
         .sort({ createdAt: -1 })
         .lean();
@@ -133,29 +149,17 @@ router.post("/", async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries/my — Logged-in user lookup (merges matching guest inquiries)
+// GET /api/discount-inquiries/my — Strict per-user active lookup (no guest auto-claim)
 router.get("/my", protect, async (req, res) => {
   try {
-    const userEmail = String(req.user?.email || "").trim().toLowerCase();
-    const userPhone = normalizePhoneDigits(req.user?.phone || req.query?.phone || "");
+    const contextKey = String(req.query.contextKey || "").trim();
+    const query = {
+      userId: req.user._id,
+      status: { $in: ["pending", "approved"] },
+      ...(contextKey ? { contextKey } : {}),
+    };
 
-    const claimFilters = [
-      ...(userEmail ? [{ email: userEmail }] : []),
-      ...(userPhone ? [{ phoneNormalized: userPhone }] : []),
-    ];
-
-    if (claimFilters.length > 0) {
-      await DiscountInquiry.updateMany(
-        { userId: null, $or: claimFilters },
-        { $set: { userId: req.user._id } }
-      );
-    }
-
-    const lookupOr = [{ userId: req.user._id }, ...claimFilters];
-
-    const list = await DiscountInquiry.find({ $or: lookupOr })
-      .sort({ createdAt: -1 })
-      .lean();
+    const list = await DiscountInquiry.find(query).sort({ createdAt: -1 }).lean();
 
     return res.json(
       list.map((doc) => ({
@@ -169,26 +173,20 @@ router.get("/my", protect, async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries/session/:sessionId — Account / checkout lookup by session (+ email/phone fallback)
+// GET /api/discount-inquiries/session/:sessionId — Guest session lookup (unowned inquiries only)
 router.get("/session/:sessionId", async (req, res) => {
   try {
     const sessionId = String(req.params.sessionId || "").trim();
-    const email = String(req.query.email || "").trim().toLowerCase();
-    const phoneNormalized = normalizePhoneDigits(req.query.phone || "");
     const contextKey = String(req.query.contextKey || "").trim();
 
-    if (!sessionId && !email && !phoneNormalized) {
-      return res.status(400).json({ message: "Session ID, email, or phone is required" });
+    if (!sessionId) {
+      return res.status(400).json({ message: "Session ID is required" });
     }
 
-    const orClauses = [
-      ...(sessionId ? [{ checkoutSessionId: sessionId }] : []),
-      ...(email ? [{ email }] : []),
-      ...(phoneNormalized ? [{ phoneNormalized }] : []),
-    ];
-
     const query = {
-      $or: orClauses,
+      checkoutSessionId: sessionId,
+      userId: null,
+      status: "pending",
       ...(contextKey ? { contextKey } : {}),
     };
 
@@ -200,7 +198,7 @@ router.get("/session/:sessionId", async (req, res) => {
 
     return res.json({
       ...latest,
-      waLink: latest.status === "approved" ? buildWaLink(latest) : null,
+      waLink: null,
     });
   } catch (err) {
     console.error("Lookup discount inquiry by session error:", err);
@@ -220,7 +218,15 @@ router.get("/:id", async (req, res) => {
       return res.status(404).json({ message: "Discount inquiry not found" });
     }
 
-    if (req.query.session && inquiry.checkoutSessionId !== String(req.query.session).trim()) {
+    const tokenUserId = resolveOptionalUserIdFromHeader(req);
+    if (inquiry.userId) {
+      if (!tokenUserId || String(inquiry.userId) !== tokenUserId) {
+        return res.status(403).json({ message: "Forbidden" });
+      }
+    } else if (
+      req.query.session &&
+      inquiry.checkoutSessionId !== String(req.query.session).trim()
+    ) {
       return res.status(403).json({ message: "Forbidden" });
     }
 
@@ -337,6 +343,12 @@ router.patch("/:id/redeem", protect, async (req, res) => {
     const inquiry = await DiscountInquiry.findById(req.params.id);
     if (!inquiry) {
       return res.status(404).json({ message: "Discount inquiry not found" });
+    }
+
+    const isOwner = inquiry.userId && String(inquiry.userId) === String(req.user._id);
+    const isAdmin = req.user?.role === "admin";
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({ message: "Forbidden" });
     }
 
     inquiry.status = "redeemed";
