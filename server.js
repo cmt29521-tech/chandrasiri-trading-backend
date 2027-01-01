@@ -15,6 +15,7 @@ const orderRoutes = require("./routes/orderRoutes");
 const payhereRoutes = require("./routes/payhereRoutes");
 const uploadRoutes = require("./routes/uploadRoutes");
 const subscribeRoute = require("./routes/subscribeRoute");
+const discountInquiryRoutes = require("./routes/discountInquiryRoutes");
 const adminRoutes = require("./routes/adminRoutes");
 const productAdminRoutes = require("./routes/productAdminRoutes");
 const adminOrderRoutes = require("./routes/adminOrderRoutes");
@@ -82,7 +83,7 @@ const corsOptions = {
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-admin-key"],
   optionsSuccessStatus: 204,
 };
 
@@ -148,6 +149,7 @@ app.use("/api/products", productRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/checkout", strictLimiter, checkoutRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/discount-inquiries", discountInquiryRoutes);
 // Keep webhook notify free of strict IP throttling; rate-limit only checkout init inside the route if needed
 app.use("/api/payments/payhere", payhereRoutes);
 app.use("/api/upload", uploadRoutes);
