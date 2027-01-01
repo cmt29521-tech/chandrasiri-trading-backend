@@ -19,7 +19,13 @@ function buildContextKey(items = [], explicitKey = "") {
   }
   if (!Array.isArray(items) || items.length === 0) return "";
   return items
-    .map((i) => `${String(i.productId || i.sku || i.name || "").trim()}:${Math.max(1, Number(i.qty) || 1)}`)
+    .map(
+      (i) =>
+        `${String(i.productId || i.sku || i.name || "").trim()}:${Math.max(
+          1,
+          Number(i.qty) || 1
+        )}`
+    )
     .sort()
     .join("|");
 }
@@ -71,23 +77,31 @@ router.post("/", async (req, res) => {
     const validUserId =
       userId && mongoose.Types.ObjectId.isValid(userId) ? userId : null;
 
-    // Prevent duplicate *pending* appeal for the exact same item/cart context
+    // Enforce: max 1 appeal per order/cart context; block if pending, approved, redeemed, or declined
     if (contextKey) {
       const ownerOr = [
         ...(validUserId ? [{ userId: validUserId }] : []),
         ...(normalizedEmail ? [{ email: normalizedEmail }] : []),
         ...(phoneNormalized ? [{ phoneNormalized }] : []),
       ];
-      const existingPending = await DiscountInquiry.findOne({
-        status: "pending",
-        contextKey,
-        ...(ownerOr.length > 0 ? { $or: ownerOr } : { checkoutSessionId: String(checkoutSessionId).trim() }),
-      }).lean();
 
-      if (existingPending) {
+      const existingForOrder = await DiscountInquiry.findOne({
+        contextKey,
+        ...(ownerOr.length > 0
+          ? { $or: ownerOr }
+          : { checkoutSessionId: String(checkoutSessionId).trim() }),
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+
+      if (existingForOrder) {
+        const isDeclined = existingForOrder.status === "declined";
         return res.status(409).json({
-          message: "You already have a pending discount appeal for these items.",
-          inquiry: existingPending,
+          code: isDeclined ? "DISCOUNT_BLOCKED" : "DISCOUNT_LIMIT_REACHED",
+          message: isDeclined
+            ? "Your discount appeal for this order was declined and is blocked. You cannot submit another appeal for this order."
+            : "Only one discount appeal is allowed per order. An appeal already exists for this order.",
+          inquiry: existingForOrder,
         });
       }
     }
@@ -137,10 +151,7 @@ router.get("/my", protect, async (req, res) => {
       );
     }
 
-    const lookupOr = [
-      { userId: req.user._id },
-      ...claimFilters,
-    ];
+    const lookupOr = [{ userId: req.user._id }, ...claimFilters];
 
     const list = await DiscountInquiry.find({ $or: lookupOr })
       .sort({ createdAt: -1 })
