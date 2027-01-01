@@ -89,7 +89,6 @@ router.post("/", async (req, res) => {
     const normalizedEmail = String(email || "").trim().toLowerCase();
     const phoneNormalized = normalizePhoneDigits(phone);
 
-    // Prefer verified JWT userId; only allow body userId if no Authorization header was sent
     const tokenUserId = resolveOptionalUserIdFromHeader(req);
     const bodyUserId =
       !req.headers.authorization &&
@@ -99,7 +98,6 @@ router.post("/", async (req, res) => {
         : null;
     const validUserId = tokenUserId || bodyUserId;
 
-    // Enforce: max 1 appeal per order/cart context for this owner/session
     if (contextKey) {
       const ownerFilter = validUserId
         ? { userId: validUserId }
@@ -154,29 +152,17 @@ router.post("/", async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries/my — Strict per-user active lookup (no guest auto-claim)
+// GET /api/discount-inquiries/my — Strict per-user active lookup
 router.get("/my", protect, async (req, res) => {
   try {
     const contextKey = String(req.query.contextKey || "").trim();
-    const baseQuery = {
+    const query = {
       userId: req.user._id,
       status: { $in: ["pending", "approved"] },
+      ...(contextKey ? { contextKey } : {}),
     };
 
-    // Try exact contextKey match first; if none, fall back to active inquiries for this user
-    // so Checkout can still recover status instead of silently dropping it
-    let list = contextKey
-      ? await DiscountInquiry.find({ ...baseQuery, contextKey })
-          .sort({ createdAt: -1 })
-          .lean()
-      : [];
-
-    if (list.length === 0) {
-      list = await DiscountInquiry.find(baseQuery)
-        .sort({ createdAt: -1 })
-        .limit(5)
-        .lean();
-    }
+    const list = await DiscountInquiry.find(query).sort({ createdAt: -1 }).lean();
 
     return res.json(
       list.map((doc) => ({
@@ -208,22 +194,18 @@ router.get("/session/:sessionId", async (req, res) => {
     };
 
     const latest = await DiscountInquiry.findOne(query).sort({ createdAt: -1 }).lean();
-
     if (!latest) {
       return res.status(404).json({ message: "No discount inquiry found for this session" });
     }
 
-    return res.json({
-      ...latest,
-      waLink: null,
-    });
+    return res.json({ ...latest, waLink: null });
   } catch (err) {
     console.error("Lookup discount inquiry by session error:", err);
     return res.status(500).json({ message: "Server Error" });
   }
 });
 
-// GET /api/discount-inquiries/:id?session=... — Checkout 5s polling endpoint
+// GET /api/discount-inquiries/:id?session=... — Checkout polling endpoint
 router.get("/:id", async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -257,7 +239,7 @@ router.get("/:id", async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries — Admin "Discount Inquiries" list
+// GET /api/discount-inquiries — Admin list
 router.get("/", protect, admin, async (req, res) => {
   try {
     const statusFilter = req.query.status;
@@ -279,7 +261,7 @@ router.get("/", protect, admin, async (req, res) => {
   }
 });
 
-// PATCH /api/discount-inquiries/:id/approve — Admin enters flat discount OR target total
+// PATCH /api/discount-inquiries/:id/approve
 router.patch("/:id/approve", protect, admin, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -305,25 +287,21 @@ router.patch("/:id/approve", protect, admin, async (req, res) => {
 
     inquiry.discountAmount = computedDiscount;
     inquiry.finalTotal = Math.max(0, inquiry.subtotalAmount - computedDiscount);
-    if (typeof adminNote === "string") {
-      inquiry.adminNote = adminNote.trim();
-    }
+    if (typeof adminNote === "string") inquiry.adminNote = adminNote.trim();
     inquiry.status = "approved";
     inquiry.isClosed = true;
     inquiry.closedAt = new Date();
     inquiry.approvedAt = new Date();
 
     await inquiry.save();
-
-    const waLink = buildWaLink(inquiry);
-    return res.json({ inquiry, waLink });
+    return res.json({ inquiry, waLink: buildWaLink(inquiry) });
   } catch (err) {
     console.error("Approve discount inquiry error:", err);
     return res.status(500).json({ message: "Server Error" });
   }
 });
 
-// PATCH /api/discount-inquiries/:id/decline — Admin declines inquiry
+// PATCH /api/discount-inquiries/:id/decline
 router.patch("/:id/decline", protect, admin, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -335,9 +313,7 @@ router.patch("/:id/decline", protect, admin, async (req, res) => {
       return res.status(404).json({ message: "Discount inquiry not found" });
     }
 
-    if (typeof req.body?.adminNote === "string") {
-      inquiry.adminNote = req.body.adminNote.trim();
-    }
+    if (typeof req.body?.adminNote === "string") inquiry.adminNote = req.body.adminNote.trim();
     inquiry.status = "declined";
     inquiry.isClosed = true;
     inquiry.closedAt = new Date();
@@ -350,7 +326,7 @@ router.patch("/:id/decline", protect, admin, async (req, res) => {
   }
 });
 
-// PATCH /api/discount-inquiries/:id/redeem — Mark approved discount as redeemed after order
+// PATCH /api/discount-inquiries/:id/redeem
 router.patch("/:id/redeem", protect, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -380,7 +356,7 @@ router.patch("/:id/redeem", protect, async (req, res) => {
   }
 });
 
-// PATCH /api/discount-inquiries/:id/whatsapp-sent — Mark WhatsApp handoff timestamp
+// PATCH /api/discount-inquiries/:id/whatsapp-sent
 router.patch("/:id/whatsapp-sent", protect, admin, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -402,7 +378,7 @@ router.patch("/:id/whatsapp-sent", protect, admin, async (req, res) => {
   }
 });
 
-// DELETE /api/discount-inquiries/:id — Admin deletes a discount appeal
+// DELETE /api/discount-inquiries/:id
 router.delete("/:id", protect, admin, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
