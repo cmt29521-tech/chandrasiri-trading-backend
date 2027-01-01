@@ -106,6 +106,17 @@ const checkoutSchema = new mongoose.Schema(
       type: busDispatchSchema,
       default: () => ({}),
     },
+    discountInquiryId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "DiscountInquiry",
+      default: null,
+      index: true,
+    },
+    discountAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     paymentMethod: {
       type: String,
       required: true,
