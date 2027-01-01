@@ -152,17 +152,48 @@ router.post("/", async (req, res) => {
   }
 });
 
-// GET /api/discount-inquiries/my — Strict per-user active lookup
+// GET /api/discount-inquiries/my — Strict per-user active lookup + guest merge
 router.get("/my", protect, async (req, res) => {
   try {
     const contextKey = String(req.query.contextKey || "").trim();
-    const query = {
-      userId: req.user._id,
+    const userId = req.user._id;
+    const userEmail = String(req.user.email || "").trim().toLowerCase();
+    const userPhoneNorm = normalizePhoneDigits(req.user.phone || "");
+
+    if (userEmail || userPhoneNorm) {
+      const contactOr = [];
+      if (userEmail) contactOr.push({ email: userEmail });
+      if (userPhoneNorm) contactOr.push({ phoneNormalized: userPhoneNorm });
+
+      await DiscountInquiry.updateMany(
+        {
+          $and: [
+            { $or: [{ userId: null }, { userId: { $exists: false } }] },
+            { $or: contactOr },
+          ],
+        },
+        { $set: { userId } }
+      ).catch(() => {});
+    }
+
+    const baseQuery = {
+      userId,
       status: { $in: ["pending", "approved"] },
-      ...(contextKey ? { contextKey } : {}),
     };
 
-    const list = await DiscountInquiry.find(query).sort({ createdAt: -1 }).lean();
+    let list = await DiscountInquiry.find({
+      ...baseQuery,
+      ...(contextKey ? { contextKey } : {}),
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    if (list.length === 0 && contextKey) {
+      list = await DiscountInquiry.find(baseQuery)
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean();
+    }
 
     return res.json(
       list.map((doc) => ({
@@ -193,9 +224,13 @@ router.get("/session/:sessionId", async (req, res) => {
       ...(contextKey ? { contextKey } : {}),
     };
 
-    const latest = await DiscountInquiry.findOne(query).sort({ createdAt: -1 }).lean();
+    const latest = await DiscountInquiry.findOne(query)
+      .sort({ createdAt: -1 })
+      .lean();
     if (!latest) {
-      return res.status(404).json({ message: "No discount inquiry found for this session" });
+      return res
+        .status(404)
+        .json({ message: "No discount inquiry found for this session" });
     }
 
     return res.json({ ...latest, waLink: null });
@@ -244,7 +279,8 @@ router.get("/", protect, admin, async (req, res) => {
   try {
     const statusFilter = req.query.status;
     const query =
-      statusFilter && ["pending", "approved", "declined", "redeemed"].includes(statusFilter)
+      statusFilter &&
+      ["pending", "approved", "declined", "redeemed"].includes(statusFilter)
         ? { status: statusFilter }
         : {};
 
@@ -276,10 +312,18 @@ router.patch("/:id/approve", protect, admin, async (req, res) => {
     const { discountAmount, finalTotalPrice, adminNote } = req.body || {};
     let computedDiscount = inquiry.discountAmount;
 
-    if (finalTotalPrice !== undefined && finalTotalPrice !== null && finalTotalPrice !== "") {
+    if (
+      finalTotalPrice !== undefined &&
+      finalTotalPrice !== null &&
+      finalTotalPrice !== ""
+    ) {
       const targetTotal = Math.max(0, Number(finalTotalPrice) || 0);
       computedDiscount = Math.max(0, inquiry.subtotalAmount - targetTotal);
-    } else if (discountAmount !== undefined && discountAmount !== null && discountAmount !== "") {
+    } else if (
+      discountAmount !== undefined &&
+      discountAmount !== null &&
+      discountAmount !== ""
+    ) {
       computedDiscount = Math.max(0, Number(discountAmount) || 0);
     }
 
@@ -313,7 +357,9 @@ router.patch("/:id/decline", protect, admin, async (req, res) => {
       return res.status(404).json({ message: "Discount inquiry not found" });
     }
 
-    if (typeof req.body?.adminNote === "string") inquiry.adminNote = req.body.adminNote.trim();
+    if (typeof req.body?.adminNote === "string") {
+      inquiry.adminNote = req.body.adminNote.trim();
+    }
     inquiry.status = "declined";
     inquiry.isClosed = true;
     inquiry.closedAt = new Date();
@@ -338,7 +384,8 @@ router.patch("/:id/redeem", protect, async (req, res) => {
       return res.status(404).json({ message: "Discount inquiry not found" });
     }
 
-    const isOwner = inquiry.userId && String(inquiry.userId) === String(req.user._id);
+    const isOwner =
+      inquiry.userId && String(inquiry.userId) === String(req.user._id);
     const isAdmin = req.user?.role === "admin";
     if (!isOwner && !isAdmin) {
       return res.status(403).json({ message: "Forbidden" });
